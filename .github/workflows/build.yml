@@ -1,0 +1,238 @@
+name: Build
+
+on:
+  push:
+    branches: ["*"]
+    tags: ["*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SYMGEN_VERSION: v1.3.2
+
+jobs:
+  build:
+    name: Build ${{matrix.platform}}
+    runs-on: ${{matrix.runner}}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            use_clang: true
+          - platform: linux-aarch64
+            runner: ubuntu-24.04
+            use_clang: true
+            cross_toolchain: cmake/LinuxAarch64Cross.cmake
+            cross_packages: g++-aarch64-linux-gnu
+          - platform: macos
+            runner: ubuntu-24.04
+            macos_archs: arm64 x86_64
+            apple_sdk_url: https://github.com/joseluisq/macosx-sdks/releases/download/14.5/MacOSX14.5.sdk.tar.xz
+            apple_sdk_sha256: 6e146275d19f027faa2e8354da5e0267513abf013b8f16ad65a231653a2b1c5d
+            apple_sdk_name: MacOSX14.5.sdk
+          - platform: ios-arm64
+            runner: ubuntu-24.04
+            apple_sdk_url: https://github.com/xybp888/iOS-SDKs/releases/download/iOS17.5-SDKs/iPhoneOS17.5.sdk.zip
+            apple_sdk_sha256: 8b5f5497751c6a9135d464555c479456542a27dc3f43fd62bf526157376a8bfd
+            apple_sdk_name: iPhoneOS17.5.sdk
+            cmake_args: >-
+              -DCMAKE_SYSTEM_NAME=iOS
+              -DCMAKE_OSX_ARCHITECTURES=arm64
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+          - platform: windows-amd64
+            runner: windows-latest
+            msvc_arch: amd64
+          - platform: windows-arm64
+            runner: windows-latest
+            msvc_arch: amd64_arm64
+          - platform: android-aarch64
+            runner: ubuntu-24.04
+            android_ndk: "29.0.14206865"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read pinned Dusklight version
+        id: dusklight
+        shell: bash
+        run: echo "version=$(sed -n 's/.*set(DUSKLIGHT_VERSION "\([^"]*\)").*/\1/p' CMakeLists.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Dusklight sources
+        uses: actions/checkout@v7
+        with:
+          repository: TwilitRealm/dusklight
+          ref: ${{steps.dusklight.outputs.version}}
+          path: dusklight
+          submodules: recursive
+
+      - name: Enable Visual Studio environment
+        if: matrix.msvc_arch
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{matrix.msvc_arch}}
+
+      - name: Install ninja (Windows)
+        if: matrix.msvc_arch
+        shell: powershell
+        run: if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
+
+      - name: Install ninja (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -y && sudo apt-get install -y ninja-build
+
+      - name: Install clang
+        if: matrix.use_clang
+        run: sudo apt-get install -y clang ${{matrix.cross_packages}}
+
+      - name: Install Apple cross toolchain
+        if: matrix.apple_sdk_url
+        shell: bash
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
+          sudo bash "$RUNNER_TEMP/llvm.sh" 22
+          sudo apt-get install -y lld-22 llvm-22 unzip
+          echo "LLVM_BIN=/usr/lib/llvm-22/bin" >> "$GITHUB_ENV"
+          sdk="$RUNNER_TEMP/$(basename "${{matrix.apple_sdk_url}}")"
+          curl -fsSL -o "$sdk" "${{matrix.apple_sdk_url}}"
+          echo "${{matrix.apple_sdk_sha256}}  $sdk" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/apple-sdk"
+          if [[ "$sdk" == *.zip ]]; then
+            unzip -q "$sdk" -d "$RUNNER_TEMP/apple-sdk"
+          else
+            tar -xJf "$sdk" -C "$RUNNER_TEMP/apple-sdk"
+          fi
+          rm -f "$sdk"
+          echo "APPLE_SDK_PATH=$RUNNER_TEMP/apple-sdk/${{matrix.apple_sdk_name}}" >> "$GITHUB_ENV"
+
+      - name: Install Android NDK
+        if: matrix.android_ndk
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ndk;${{matrix.android_ndk}}
+
+      - name: Configure CMake
+        shell: bash
+        run: |
+          # Release, a debug build needs the VS-only debug runtime on Windows
+          args=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DDUSKLIGHT_DIR="$PWD/dusklight" ${{matrix.cmake_args}})
+          if [[ -n "${{matrix.android_ndk}}" ]]; then
+            args+=(-DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/${{matrix.android_ndk}}/build/cmake/android.toolchain.cmake"
+                   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28)
+          fi
+          if [[ "${{matrix.use_clang}}" == "true" ]]; then
+            args+=(-DCMAKE_CXX_COMPILER=clang++)
+          fi
+          if [[ -n "${{matrix.apple_sdk_url}}" ]]; then
+            args+=(-DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/AppleCross.cmake")
+          fi
+          if [[ -n "${{matrix.cross_toolchain}}" ]]; then
+            args+=(-DCMAKE_TOOLCHAIN_FILE="$PWD/${{matrix.cross_toolchain}}")
+          fi
+          if [[ -n "${{matrix.macos_archs}}" ]]; then
+            for arch in ${{matrix.macos_archs}}; do
+              cmake -B "build-$arch" "${args[@]}" -DCMAKE_OSX_ARCHITECTURES="$arch"
+            done
+          else
+            cmake -B build "${args[@]}"
+          fi
+
+      - name: Build
+        shell: bash
+        run: |
+          if [[ -n "${{matrix.macos_archs}}" ]]; then
+            for arch in ${{matrix.macos_archs}}; do
+              cmake --build "build-$arch" --parallel
+            done
+          else
+            cmake --build build --parallel
+          fi
+
+      - name: Stage bundle
+        shell: bash
+        run: |
+          if [[ -n "${{matrix.macos_archs}}" ]]; then
+            for arch in ${{matrix.macos_archs}}; do
+              mkdir -p "dist/mod-macos-$arch"
+              cp "build-$arch"/mods/*.dusk "dist/mod-macos-$arch/"
+            done
+          else
+            mkdir -p dist/mod-${{matrix.platform}}
+            cp build/mods/*.dusk dist/mod-${{matrix.platform}}/
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bundle-${{matrix.platform}}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  combine:
+    name: Combine bundles
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bundle-*
+          path: dist/
+          merge-multiple: true
+
+      - name: Check all platforms present
+        run: |
+          python3 - <<'PY'
+          import sys, zipfile
+          from pathlib import Path
+          bad = 0
+          for p in ["linux-x86_64", "linux-aarch64", "macos-arm64", "macos-x86_64", "ios-arm64",
+                    "windows-amd64", "windows-arm64", "android-aarch64"]:
+              bundles = sorted(Path(f"dist/mod-{p}").glob("*.dusk"))
+              if not bundles:
+                  print(f"missing bundle: {p}")
+                  bad = 1
+                  continue
+              for b in bundles:
+                  libs = sorted({n.split("/")[1] for n in zipfile.ZipFile(b).namelist()
+                                 if n.startswith("lib/") and n.count("/") >= 2})
+                  if libs != [p]:
+                      print(f"{b}: expected lib/{p}/ only, found {libs or 'none'}")
+                      bad = 1
+          sys.exit(bad)
+          PY
+
+      - name: Install symgen
+        run: |
+          curl -fsSL -o symgen \
+            "https://github.com/encounter/symgen/releases/download/${SYMGEN_VERSION}/symgen-linux-x86_64"
+          chmod +x symgen
+
+      - name: Merge bundles
+        run: python3 tools/merge_mod.py -o combined/te_pack_runtime.dusk --symgen ./symgen dist/*/*.dusk
+
+      - uses: actions/upload-artifact@v7
+        if: github.ref_name != 'main' && !startsWith(github.ref, 'refs/tags/')
+        with:
+          name: te_pack_runtime
+          path: combined/te_pack_runtime.dusk
+          retention-days: 3
+
+      # tp tools downloads releases/latest/download/te_pack_runtime.dusk
+      - name: Create or update Release from mod.json version
+        if: github.ref_name == 'main' || startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{github.token}}
+          GH_REPO: ${{github.repository}}
+        run: |
+          TAG_NAME="v$(python3 -c "import json; print(json.load(open('mod.json'))['version'])")"
+          gh release create "$TAG_NAME" combined/te_pack_runtime.dusk \
+            --title "TE Pack Runtime $TAG_NAME" \
+            --target "${{github.sha}}" \
+            --generate-notes || \
+          gh release upload "$TAG_NAME" combined/te_pack_runtime.dusk --clobber

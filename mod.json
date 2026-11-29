@@ -1,0 +1,7 @@
+{
+  "id": "dev.fimmel.te_pack_runtime",
+  "name": "TE Pack Runtime",
+  "version": "1.0.0",
+  "author": "Fimmel",
+  "description": "Runtime for TP Tools mod packs: adds the Collection slots from res/pack.json through Twilit Essentials."
+}
