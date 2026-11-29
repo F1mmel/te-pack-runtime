@@ -31,11 +31,13 @@ struct Json {
     double number = 0.0;
     std::string text;
     std::vector<Json> items;
-    std::vector<std::pair<std::string, Json>> fields;
+    // keys and values apart, a pair<string, Json> inside Json itself doesnt build with libstdc++
+    std::vector<std::string> keys;
+    std::vector<Json> values;
 
     const Json* get(const char* key) const {
-        for (const auto& field : fields) {
-            if (field.first == key) return &field.second;
+        for (size_t i = 0; i < keys.size() && i < values.size(); i++) {
+            if (keys[i] == key) return &values[i];
         }
 
         return nullptr;
@@ -221,13 +223,14 @@ private:
             skip_space();
             if (m_pos >= m_end || *m_pos != '"') return false;
 
-            out.fields.emplace_back();
-            if (!string(out.fields.back().first)) return false;
+            out.keys.emplace_back();
+            if (!string(out.keys.back())) return false;
 
             skip_space();
             if (m_pos >= m_end || *m_pos++ != ':') return false;
 
-            if (!value(out.fields.back().second)) return false;
+            out.values.emplace_back();
+            if (!value(out.values.back())) return false;
 
             skip_space();
             if (m_pos >= m_end) return false;
